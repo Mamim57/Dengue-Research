@@ -1,0 +1,351 @@
+WORK PLAN: Merging Dengue + Weather Datasets
+=============================================
+(Based on Document/Dataset Documentation.pdf + user instructions, 2026-09-03)
+
+*** REFERENCE: full pre-defense thesis report (read 2026-09-05) ***
+Document/An_Explainable_Deep_Learning_Framework_for_Division_wise_Dengue_
+Forecasting_in_Bangladesh_Using_Climate_and_Surveillance_Data_Report_2026.pdf
+This is the authoritative, full planning document for the whole thesis
+("An Explainable Deep Learning Framework for Division-wise Dengue
+Forecasting in Bangladesh", UAP, team: Md. Shahid Al Mamim, Lubna Akter,
+Hridita Lasker; pre-defense 2026-07-07, final defense Dec 2026). It
+confirms everything in this work_plan.txt (monthly agg rules, models,
+metrics, time-based split, outbreak threshold = division-wise 75th
+percentile) and additionally:
+  - Explicitly lists "monthly aggregation may reduce the number of
+    training samples for deep learning models" as an acknowledged
+    limitation (Ch. 5.5 / 8.3) -- independently confirms the small-
+    sample-size concern already raised earlier in this file.
+  - Appendix B / Table 4.3 list dengue_deaths as part of the intended
+    final monthly dataset (monthly SUM), which conflicts with the
+    user's instruction to drop daily_deaths from the daily merge in
+    this pipeline (section 1 below) -- flagged for the user to decide;
+    not changed here since it was an explicit instruction.
+
+*** CORRECTION (2026-09-05) ***
+The first version of this plan/scripts aggregated daily data straight to
+monthly (division+year+month), which collapsed the ~14,430-row raw
+dengue sheet down to ~728 rows. That was wrong -- the goal for THIS step
+is a single combined DAILY dataset that keeps the same ~14,400+ rows as
+the cleaned raw dengue sheet, with that exact day's weather values
+attached as extra columns, and static division demographics repeated
+per division. Monthly aggregation (sections 3/4 below, as originally
+written) is now pushed to a separate LATER step -- see section 6.
+Sections 1-2 below (which features to keep, cleaning rules) are still
+accurate and unchanged.
+
+1. IDENTIFY WHICH FEATURES TO KEEP
+-----------------------------------
+Dengue_Daily_Raw (source: Raw Datasets/Dengue Data/Dengue_Thesis_Raw_Data_2019_to_2026.xlsx, sheet "3_Dengue_Daily_Raw"):
+  KEEP   -> date (cleaned/typo-fixed version of report_date), year, month,
+            division, daily_cases
+  DROP   -> entry_by (not needed for modeling)
+  DROP   -> daily_deaths (per user instruction; also 92% blank in raw data)
+  DROP   -> source_file_or_link (per user instruction; only needed for manual verification)
+
+  Note: the raw "report_date" column itself is dropped, but a cleaned
+  "date" column (typos fixed, plain YYYY-MM-DD) is kept in its place --
+  a day-level date is required to (a) attach the correct day's weather
+  values to each row, and (b) keep ~14,400+ rows meaningfully distinct
+  (without it, many rows would only differ by division+year, no way to
+  tell which day they belong to). "month" is also kept for the same
+  reason plus later feature engineering (season, monthly aggregation).
+
+Weather_*_daily_2019_2026.csv (8 files, one per division, NASA POWER):
+  KEEP ALL 8 variables, but the confusing raw NASA codes will NEVER appear
+  in any cleaned/intermediate/final file -- only meaningful names, renamed
+  right at the first cleaning step:
+
+    Raw NASA code        ->  Meaningful column name
+    -------------------------------------------------
+    T2M_MAX               ->  temp_max
+    T2M_MIN                ->  temp_min
+    T2M                     ->  temp_avg
+    RH2M                    ->  humidity
+    PRECTOTCORR             ->  rainfall
+    PS                      ->  surface_pressure
+    WS2M                    ->  wind_speed
+    ALLSKY_SFC_SW_DWN       ->  solar_radiation
+    YEAR + DOY              ->  converted to a real calendar date, then
+                                 split into plain "year" and "month" columns
+                                 (DOY itself is dropped after conversion)
+
+  Division name will be taken from filename (e.g. weather_dhaka_... -> Dhaka).
+
+4_Division_Info (BBS Census 2022, static):
+  KEEP ALL -> division, population_2022, population_density_2022, household_size_2022
+  (merged in at the end, same value repeated for every month/row of a division)
+
+2. CLEAN THE DATASETS (fix issues found during inspection)
+------------------------------------------------------------
+Dengue sheet:
+  - Drop 13 fully-blank rows.
+  - Fix 3 known report_date typos (year mistyped) found by cross-checking
+    year/month columns and source_file_or_link:
+      2205-02-12 -> 2025-02-12   (16 rows across all divisions, 2 dates)
+      2205-02-13 -> 2025-02-13
+      2023-03-24 -> 2025-03-24   (rows where year column already says 2025
+                                   and source link says "20250324")
+  - Standardize division spelling (Title Case, trim spaces) against the
+    canonical 8-division list from the documentation (Dhaka, Chattogram,
+    Rajshahi, Khulna, Barishal, Sylhet, Rangpur, Mymensingh). If any
+    "Dhaka City"/"Dhaka Division" style split rows are found, sum them
+    into "Dhaka" (per documentation rule 10.2) -- not observed in current
+    data, but the script will still check defensively.
+  - Add Mymensingh to the division reference list (missing in
+    2_Division_List, but present in 4_Division_Info and in the raw data).
+  - Drop exact duplicate (report_date, division) rows if values match;
+    for the conflicting duplicates found (2020-01-29 Dhaka and the
+    2023/2025-03-24 batch) keep the row with the correct/plausible date
+    and drop the stale one.
+
+Weather CSVs:
+  - Skip the 15-line NASA metadata header, read the actual data table.
+  - Convert YEAR + DOY -> calendar date -> year, month columns.
+  - Drop rows where any variable == -999 (NASA "missing" marker; currently
+    the last 6 days of each file, i.e. late June/2026 not yet available).
+  - Attach division name (from filename) and lat/long (from documentation
+    section 6.6 / xlsx "2_Division_List" + Mymensingh coords).
+
+3. MERGE DATASETS (DAILY LEVEL -- no aggregation in this step)
+------------------------------------------------------------------
+dengue_daily_clean is the BASE (left side) of the join -- its rows
+define the final row count (~14,400+), matching the cleaned raw dengue
+sheet. This is deliberate: it's a row-for-row enriched version of the
+raw dengue data, not a monthly summary.
+
+  final = dengue_daily_clean
+            .LEFT JOIN weather_daily_clean   ON (division, date)
+            .LEFT JOIN division_info         ON (division)
+
+Because it's a LEFT join starting from dengue's rows (which only exist
+from 2019-08-27 onward), weather is automatically "synced" from that
+same start date -- no weather-only rows for earlier dates ever appear.
+
+Final column order:
+  date, year, month, division, daily_cases,
+  temp_avg, temp_min, temp_max, rainfall, humidity, wind_speed,
+  surface_pressure, solar_radiation,
+  population_2022, population_density_2022, household_size_2022
+
+Not included at this stage: incidence_per_100k. At daily granularity a
+per-day incidence figure isn't very meaningful (case counts are small,
+reporting is sporadic) -- it belongs in the later monthly-aggregated
+dataset (section 6).
+
+Note: a few rows may have blank daily_cases (report existed for that
+date but no case count was given for that division) or blank weather
+columns (date outside NASA POWER's available range). Both are left as
+blank/NaN, never silently filled with 0.
+
+4. OUTPUT
+----------
+Scripts location : Merging Scripts/
+  01_clean_dengue.py   -> cleans the dengue sheet, keeps DAILY rows
+                           -> Datasets/dengue_daily_clean.csv
+  02_clean_weather.py  -> cleans all 8 weather CSVs, keeps DAILY rows
+                           -> Datasets/weather_daily_clean.csv
+  03_merge_final.py    -> left-joins dengue + weather + division info
+                           -> Datasets/final_combined_dataset.csv
+  run_all.py           -> runs the 3 scripts in order
+
+Format decision: ONE single combined CSV in long/tidy format (one row =
+one division + one day, "division" as a plain column), NOT 8 separate
+per-division files -- same reasoning as before (pooling divisions helps
+model training later, easy to filter/group by division when needed,
+SHAP/attention explainability works naturally from one file).
+
+5b. BUILD FINAL MONTHLY DATASET (04_build_monthly.py)
+------------------------------------------------------
+Aggregates Datasets/final_combined_dataset.csv (daily) into
+Datasets/Final_Monthly_Dataset.csv (division + year + month):
+  dengue_cases, rainfall           -> monthly SUM (min_count=1, so an
+                                       all-blank month stays NaN, not 0)
+  temp_avg/min/max, humidity,
+  wind_speed, surface_pressure,
+  solar_radiation                  -> monthly MEAN
+  population_2022, density,
+  household_size                   -> re-merged from Division_Info (static)
+  incidence_per_100k               -> dengue_cases / population_2022 * 1e5
+
+This is the dataset intended for feature engineering and modeling.
+daily_deaths is not present anywhere in this pipeline (dropped per user
+instruction), even though the thesis report's Appendix B / Table 4.3
+list dengue_deaths as part of the intended final dataset -- flagged
+earlier in this file, left out per explicit instruction.
+
+5c. FEATURE ENGINEERING (05_feature_engineering.py)
+------------------------------------------------------
+Reads Final_Monthly_Dataset.csv (read-only, never modified). Builds a
+full division x calendar-month grid first (so shift()/rolling() respect
+real calendar gaps like 2020-2021 instead of jumping across them), then
+adds:
+  - lag features: cases_lag_1/2, rainfall_lag_1/2/3, humidity_lag_1/2,
+    temp_avg_lag_1/2 (each = value N calendar months before the CURRENT
+    row -- equivalent info to the doc's examples, just anchored to the
+    current row instead of the target row)
+  - rolling features: cases_rolling_3_month (mean), rainfall_rolling_3_month
+    (sum), humidity_rolling_3_month (mean) -- trailing 3-month window
+    INCLUDING the current month
+  - seasonal: monsoon_season (Jun-Sep), post_monsoon_season (Oct-Nov)
+  - targets: next_month_dengue_cases (regression), outbreak_next_month
+    (classification, division-wise 75th percentile threshold -- computed
+    on full history for now; re-derive from TRAIN rows only when doing
+    the real train/test evaluation, to avoid leakage)
+
+Two outputs:
+  Datasets/Monthly_Features_Full.csv  -- full grid, NaNs kept, for audit
+  Datasets/Model_Ready_Dataset.csv    -- rows dropped only if: current
+    dengue_cases missing, current weather missing, or target missing.
+    This is the file model training scripts should read from.
+
+6. MODEL TRAINING (Models/ folder)
+--------------------------------------------------------------
+  Models/data_utils.py    -- shared feature list, load, one-hot encode
+                              division, chronological (period-based)
+                              train/test split. Every model script must
+                              use this so all models are compared on
+                              the exact same features/split.
+  Models/train_xgboost.py -- XGBoost benchmark (regression: next_month_
+                              dengue_cases; classification: outbreak_
+                              next_month), evaluated with MAE/RMSE/MAPE/R2
+                              and Accuracy/Precision/Recall/F1/ROC-AUC,
+                              plus SHAP summary plots (XAI). Written
+                              FIRST on purpose -- fast to run, no
+                              sequence windowing needed, and validates
+                              that the engineered features/targets are
+                              usable before investing in the deep
+                              learning models below.
+  Models/requirements.txt -- pandas, numpy, scikit-learn, xgboost, shap,
+                              matplotlib, tensorflow
+
+  STATUS: XGBoost run once by the user -- result accepted as final
+  benchmark (R2 ~0.75-0.78, Accuracy 0.9 / ROC-AUC 0.93 classification).
+  Both regression variants (raw-cases and incidence-based) kept; the
+  incidence-based one is marginally better and is what the deep
+  learning models below are compared against (in case-count units).
+
+  Deep learning models (written, NOT run yet):
+    Models/sequence_utils.py -- builds (samples, 6 timesteps, features)
+      windows from Datasets/Monthly_Features_Full.csv (the full
+      calendar grid, so a window can never silently bridge the 2020-
+      2021 reporting gap). Target = the month right after each window's
+      own incidence_per_100k. Chronological split (same rule as
+      data_utils.py) + a further chronological train/val split (for
+      early stopping) + StandardScaler fit on train only.
+    Models/dl_common.py -- shared Keras layer (AttentionPooling, a
+      simple additive attention used by both attention models),
+      5 model-builder functions, and one train_and_evaluate() used by
+      every script below (same optimizer/early-stopping/metrics for
+      all, predictions converted back to case counts for reporting).
+      NOTE: "Attention-ConvLSTM" is implemented as Conv1D + LSTM +
+      attention -- true spatial ConvLSTM2D doesn't apply to a single
+      per-division time series (no spatial grid); this is documented
+      in the file and is standard practice in time-series literature.
+    Models/train_lstm.py, train_gru.py, train_cnn_lstm.py,
+      train_attention_lstm.py, train_attention_convlstm.py -- one each,
+      all thin wrappers around sequence_utils.py + dl_common.py. The
+      two attention models additionally save attention_weights.csv +
+      attention_importance.png per run (XAI: which past months mattered).
+    Models/compare_all_models.py -- reads every model's metrics.json
+      (XGBoost + all 5 DL) into one ranked comparison table/CSV.
+    Models/run_all_dl.py -- runs all 5 DL scripts + the comparison in
+      order.
+
+  RESULT (run once by the user): all 5 DL models beat both XGBoost
+  variants. GRU best on every metric (R2=0.926) AND verified stable
+  across a 5-seed check (R2 in [0.909, 0.950]). Attention-ConvLSTM --
+  the originally proposed "main model" -- was competitive on the first
+  run (R2=0.88) but FAILED outright in 2 of 5 seeds (R2 as low as 0.31,
+  MAPE >250%) even with the log1p/clipnorm fixes -- flagged as unstable,
+  not reliable enough to present as the primary model without further
+  work (lower learning rate / simpler architecture / seed-ensembling).
+
+  DECISION: GRU picked as the final model (best + stable). Since GRU
+  has no built-in attention, added Models/explain_gru.py for post-hoc
+  XAI:
+    - permutation feature importance (shuffle each of the 12 input
+      variables across the test set, measure RMSE increase)
+    - permutation "which past month matters" importance (shuffle one
+      whole timestep at a time -- directly comparable to the attention
+      models' attention_importance.png)
+    - best-effort SHAP GradientExplainer plot (bonus; skipped gracefully
+      on version mismatch, permutation results are the primary XAI output)
+  dl_common.py was also updated to save the trained model
+  (results/<model>/model.keras) so explain_gru.py can load it instead
+  of retraining. Output goes to the SAME results/gru/ folder, no new
+  top-level folder needed.
+
+  STATUS: run once by the user -- confirmed working. GRU: R2=0.931.
+  Feature importance top hits: surface_pressure, temp_min/avg, humidity,
+  current incidence/cases (rainfall/wind/temp_max/solar barely matter --
+  a genuine, model-specific difference worth discussing vs XGBoost's
+  SHAP, where temperature + rainfall_lag_3 stood out instead). Timestep
+  importance: cleanly monotonic, "1 month ago" matters ~5-6x more than
+  "6 months ago" -- matches the attention models' finding via a
+  completely different XAI method (permutation vs attention), a good
+  cross-validation point for the thesis. SHAP GradientExplainer failed
+  (shap/tensorflow version mismatch) and was skipped gracefully as
+  designed; permutation importance is the reported XAI result.
+
+7. LOCAL DEMO WEBSITE (Website/ folder, new top-level folder)
+--------------------------------------------------------------
+  Purpose: viva/thesis-defense demo only (not deployed publicly) -- user
+  picks a division + month, sees GRU's prediction, can edit the input
+  for a what-if scenario, and sees a live, per-prediction explanation.
+
+  Website/app.py (Streamlit) -- run with `streamlit run app.py` from
+    the Website folder. Loads Models/results/gru/model.keras +
+    scaler.joblib (train_gru.py now saves the scaler too, needed to
+    preprocess a new/edited input the same way training data was
+    scaled) + Monthly_Features_Full.csv (via sequence_utils, for
+    pre-filling the input table with real history and listing which
+    target months are predictable).
+  Website/requirements.txt
+
+  XAI method here is OCCLUSION-based, not the permutation-importance
+  from explain_gru.py -- permutation importance needs a KNOWN true
+  answer (it measures RMSE degradation), which a live "what-if"
+  prediction doesn't have. Occlusion instead asks "how much would THIS
+  prediction change if input X were replaced by its historical
+  average" -- never needs ground truth. Because inputs are
+  StandardScaler-normalized, "historical average" = 0.0 in scaled
+  space, so no separate lookup table is needed.
+
+  STATUS: written, NOT run yet. Run order: train_gru.py (needs
+  re-running once more so scaler.joblib gets saved) -> `streamlit run
+  app.py` from Website/.
+
+  Model comparison + XAI methodology (for later reference, not started):
+    1. Fix ONE chronological train/val/test split (never random shuffle
+       for time series) and use it for every model, e.g. train up to
+       2024-12, validate on 2025, test on 2025-end/2026.
+    2. Train all candidate models (RF/XGBoost need tabular+lag features;
+       LSTM/GRU/CNN-LSTM/Attention variants need windowed sequences +
+       scaled features).
+    3. Evaluate every model on the SAME held-out test set with the same
+       metrics (MAE, RMSE, MAPE, R² for regression). Average over a few
+       random seeds for the DL models since they are non-deterministic.
+    4. Pick the best model by a metric decided in advance (e.g. RMSE),
+       checking it is consistently good across divisions, not just on
+       average.
+    5. XAI is applied AFTER the best model is picked (post-hoc, on the
+       trained model, not during training):
+         - SHAP for XGBoost/Random Forest
+         - Attention-weight visualization for attention-based DL models
+       Common practice: explain both the XGBoost benchmark (SHAP) and
+       the best deep learning model (attention) side by side for the
+       thesis discussion, even if only the DL model is the final
+       "winner" -- this is optional but strengthens the explainability
+       narrative.
+
+STATUS: Full 4-script pipeline in "Merging Scripts/":
+  01_clean_dengue.py  -> Datasets/dengue_daily_clean.csv
+  02_clean_weather.py -> Datasets/weather_daily_clean.csv
+  03_merge_final.py   -> Datasets/final_combined_dataset.csv (daily, ~14,400+ rows)
+  04_build_monthly.py -> Datasets/Final_Monthly_Dataset.csv (monthly, modeling-ready)
+  run_all.py runs all 4 in order.
+Scripts 1-3 have been run once already (daily outputs verified: 14,430
+rows, correct division counts, date range 2019-08-27 to 2026-07-19).
+04_build_monthly.py is newly added and NOT run yet -- user will run it
+(via run_all.py or standalone) and report back the row count / preview.

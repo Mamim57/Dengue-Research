@@ -1,0 +1,541 @@
+THESIS DOCUMENTATION: Dataset, Modeling, and Explainable AI Work
+===================================================================
+Division-wise Dengue Forecasting in Bangladesh Using Explainable Deep
+Learning (report-ready record of everything done, found, and decided
+in this phase of the project -- written to be lifted directly into the
+thesis's Methodology / Results / Discussion / Limitations chapters)
+
+Prepared: 2026-09 (see work_plan.txt for the running task log this was
+distilled from)
+
+
+1. WHAT THIS PHASE COVERED
+===========================
+Starting from three raw, unmerged data sources (DGHS dengue reports,
+NASA POWER weather data, BBS demographic data), this phase:
+  1. Cleaned and merged them into one daily combined dataset.
+  2. Aggregated that into a monthly, division-wise dataset.
+  3. Engineered lag/rolling/seasonal/target features.
+  4. Trained and compared 7 forecasting models (XGBoost x2 variants,
+     LSTM, GRU, CNN-LSTM, Attention-LSTM, Attention-ConvLSTM).
+  5. Selected a final model based on accuracy AND verified stability
+     (not accuracy alone).
+  6. Produced Explainable AI (XAI) output for both the ML benchmark
+     (SHAP) and the final chosen model (permutation importance).
+  7. Built a local Streamlit demo that predicts and explains live.
+
+Everything below states plainly what worked, what didn't, and why --
+including the parts that had to be corrected mid-way, since an honest
+account of that (data leakage checks, an unstable model discovered and
+documented, a metric that misbehaved and was fixed) is itself useful
+material for a Methodology/Discussion chapter.
+
+
+2. DATA SOURCES
+================
+2.1 Dengue surveillance data
+  Source: DGHS (Directorate General of Health Services, Bangladesh)
+          daily dengue status reports, manually compiled into
+          Raw Datasets/Dengue Data/Dengue_Thesis_Raw_Data_2019_to_2026.xlsx
+  Sheet used: "3_Dengue_Daily_Raw"
+  Columns: entry_by, report_date, year, month, division, daily_cases,
+           daily_deaths, source_file_or_link
+  Raw size: 14,443 rows; 14,430 valid (13 fully-blank rows removed).
+  Coverage: 2019-08-27 to 2026-07-19, all 8 divisions.
+  Per-division row counts: Dhaka 1805, Chattogram 1805, Khulna 1805,
+  Barishal 1805, Rajshahi 1803, Rangpur 1803, Mymensingh 1803, Sylhet 1801.
+
+2.2 Weather data
+  Source: NASA POWER Data Access Viewer, one CSV per division:
+          Raw Datasets/Weather Data/weather_<division>_daily_2019_2026.csv
+  Variables (NASA code -> renamed): T2M_MAX->temp_max, T2M_MIN->temp_min,
+  T2M->temp_avg, RH2M->humidity, PRECTOTCORR->rainfall, PS->surface_pressure,
+  WS2M->wind_speed, ALLSKY_SFC_SW_DWN->solar_radiation.
+  Coverage: 2019-01-01 onward; each file's last ~6 days were the NASA
+  "missing data" marker (-999) and were dropped.
+
+2.3 Demographic data
+  Source: BBS (Bangladesh Bureau of Statistics) Population & Housing
+          Census 2022 Preliminary Report, "4_Division_Info" sheet in
+          the same xlsx.
+  Variables: population_2022, population_density_2022, household_size_2022
+             (static per division).
+
+
+3. DATA QUALITY ISSUES FOUND AND FIXED
+========================================
+These were discovered by direct inspection of the raw sheet, not
+assumed -- each is a genuine data-entry problem in the source file, now
+corrected in the cleaning script with an exact-match rule so nothing
+else is touched:
+
+  a) 2 dates entered with year "2205" instead of "2025"
+     (2205-02-12 and 2205-02-13, 16 rows across all 8 divisions) --
+     fixed by year replacement, confirmed via the surviving year column
+     and source_file_or_link both saying 2025.
+
+  b) A batch of 8 rows dated "2023-03-24" was actually 2025-03-24 data
+     (the year column said 2025, and the source link said "20250324",
+     not "20230324") -- fixed by correcting the date; this resolved
+     what first looked like a duplicate-row problem.
+
+  c) One Dhaka row dated "2020-01-29" was actually 2020-01-30 data
+     (source link said "20200130") -- same kind of fix.
+
+  d) 2_Division_List (in the same workbook) was missing Mymensingh,
+     even though Mymensingh appears in the raw data and in
+     4_Division_Info -- worked around by using the canonical 8-division
+     list from the Dataset Documentation instead of that sheet.
+
+  e) No "Dhaka City" / "Dhaka Division" split was found in the current
+     data (the Dataset Documentation anticipated this might happen) --
+     a defensive rule to merge them into "Dhaka" if it ever occurs was
+     kept in the cleaning script anyway.
+
+  f) daily_deaths was ~93% blank in the raw sheet and was dropped from
+     the whole pipeline per an explicit decision (not used anywhere,
+     including feature engineering and modeling) -- NOTE: the original
+     thesis report's Table 4.3 / Appendix B do list dengue_deaths as
+     part of the intended final dataset; this is a known, deliberate
+     deviation that should be mentioned explicitly if asked about it
+     in the defense.
+
+  g) A major GAP IN REPORTING was found for 2020-2021: across all 8
+     divisions, only 6/96 division-months had any dengue data in 2020,
+     and 7/96 in 2021 (almost certainly a COVID-era interruption in
+     DGHS's daily reporting or its digitization). From 2022 onward,
+     coverage improves sharply: 73/96 (2022), 85/96 (2023), 92/96
+     (2024), 91/96 (2025). This gap is the single most important data
+     limitation in the whole project -- it is why a "full calendar
+     grid" construction step (see Section 5) was necessary before any
+     lag/rolling feature or sequence model could be built correctly.
+
+
+4. MERGING PIPELINE
+=====================
+Location: Merging Scripts/ (numbered 01-05, run via run_all.py)
+
+4.1 First attempt and its bug (documented honestly)
+  The first version of the pipeline aggregated straight to monthly
+  totals, which collapsed the ~14,430-row cleaned dengue sheet down to
+  ~728 rows. This was identified as wrong: the actual goal for the
+  merge step was a row-for-row DAILY combined dataset (same row count
+  as the cleaned raw sheet), with weather columns attached, not an
+  immediate monthly summary. The scripts were rewritten accordingly
+  (see 4.2); monthly aggregation was moved to its own later, explicit
+  step (Section 5).
+
+4.2 Final daily merge (01_clean_dengue.py, 02_clean_weather.py, 03_merge_final.py)
+  - Dengue cleaned to day-level: date, year, month, division, daily_cases
+    (entry_by, daily_deaths, source_file_or_link dropped).
+  - Weather cleaned to day-level per division, columns renamed to the
+    meaningful names in Section 2.2 (raw NASA codes never appear in any
+    output file).
+  - Merge: dengue LEFT JOIN weather on (division, date), then LEFT JOIN
+    division demographic info on (division). Dengue is deliberately the
+    base of the join (not weather) -- since dengue reporting only
+    starts 2019-08-27, this means weather is automatically "synced"
+    from that same start date with no extra weather-only rows appearing
+    for earlier dates.
+  - Output: Datasets/final_combined_dataset.csv -- 14,430 rows.
+    5,798 rows have a blank daily_cases (a report existed for that date
+    but no case count was given for that division -- left blank, never
+    filled with 0). 208 rows have blank weather (dates beyond NASA
+    POWER's available range, e.g. the very end of the series).
+
+4.3 Monthly aggregation (04_build_monthly.py)
+  Aggregates the daily combined file to (division, year, month):
+    dengue_cases, rainfall  -> monthly SUM (min_count=1, so an
+                                 all-missing month stays NaN, not 0)
+    temp_avg/min/max, humidity, wind_speed, surface_pressure,
+    solar_radiation          -> monthly MEAN
+  Re-merges population/density/household_size (static) and computes
+  incidence_per_100k = dengue_cases / population_2022 * 100000.
+  Output: Datasets/Final_Monthly_Dataset.csv -- 504 rows (63 distinct
+  calendar months x 8 divisions; a month only appears if at least one
+  daily report existed for it, per Section 3g's gap). 58 rows have no
+  dengue_cases value (the only report(s) that month didn't include a
+  usable count); 8 rows (July 2026, all divisions) have no weather
+  value (beyond NASA's covered range).
+
+
+5. FEATURE ENGINEERING
+========================
+Location: Merging Scripts/05_feature_engineering.py
+
+5.1 Why a full calendar grid was built first (important methodological point)
+  Because of the 2020-2021 reporting gap, simply computing "the
+  previous row" as "last month" would sometimes silently jump across
+  a 1-2 year gap and mislabel a much older month as "last month". To
+  prevent this, one row per division per CALENDAR month (not per
+  reported month) is built first, with NaN filled in for months that
+  have no source data, and only THEN are lag/rolling/shift operations
+  applied. This makes a gap show up correctly as NaN in downstream
+  features instead of silently producing a wrong value.
+
+5.2 Features created
+  Lag: cases_lag_1/2, rainfall_lag_1/2/3, humidity_lag_1/2, temp_avg_lag_1/2
+  Rolling (trailing 3-month window INCLUDING the current month, matching
+  the Dataset Documentation's own worked example): cases_rolling_3_month
+  (mean), rainfall_rolling_3_month (sum), humidity_rolling_3_month (mean)
+  Seasonal: monsoon_season (Jun-Sep), post_monsoon_season (Oct-Nov)
+  Targets: next_month_dengue_cases (regression), next_month_incidence_
+  per_100k (population-normalized regression alternative -- added later,
+  see Section 6.2), outbreak_next_month (classification: 1 if next
+  month's cases exceed that division's own historical 75th percentile,
+  else 0 -- NOTE: this threshold is currently computed over the full
+  available history for convenience; a fully rigorous evaluation should
+  recompute it from TRAINING rows only, to avoid any leakage of future
+  information into the threshold).
+
+5.3 Outputs
+  Datasets/Monthly_Features_Full.csv -- the full calendar grid with
+    every feature above, NaNs kept, for audit/traceability.
+  Datasets/Model_Ready_Dataset.csv -- 412 rows: the same, but with rows
+    dropped ONLY where current dengue_cases is missing, current weather
+    is missing, or the regression target is missing (used by the
+    flat-row XGBoost models).
+
+
+6. MODELING
+============
+Location: Models/ (data_utils.py, sequence_utils.py, dl_common.py,
+train_xgboost.py, train_lstm.py, train_gru.py, train_cnn_lstm.py,
+train_attention_lstm.py, train_attention_convlstm.py,
+compare_all_models.py, explain_gru.py, run_all_dl.py)
+
+6.1 Train/test protocol (used by every model, for a fair comparison)
+  Chronological (time-based) split, never random -- required because
+  this is a time-series forecasting problem. Cutoff chosen by calendar
+  period (not row count), so every test-set row's month is later than
+  every training-set row's month, with no leakage in either direction.
+  For the flat XGBoost table: train = 2019-08 to 2025-06 (322 rows),
+  test = 2025-07 to 2026-06 (90 rows). For the sequence-based deep
+  learning models (6-month input windows, built only from gap-free
+  stretches of the full calendar grid -- see Section 5.1): 287 usable
+  sequences total, split into train=188, a chronological validation
+  slice of 33 (carved from the tail of the training period only, for
+  early stopping), and test=66.
+
+6.2 XGBoost benchmark (train_xgboost.py)
+  Two regression variants were trained and compared, because raw dengue
+  case counts scale with a division's population (Dhaka ~44M vs
+  Sylhet ~11M), which was found to make a single pooled model
+  disproportionately prioritize getting Dhaka's large numbers right at
+  the expense of relative accuracy on smaller divisions:
+    (a) predicting next_month_dengue_cases directly
+    (b) predicting next_month_incidence_per_100k (population-normalized),
+        converted back to case counts for reporting
+  Both were also trained on log1p(target) rather than the raw skewed
+  target -- dengue case counts are heavily right-skewed (many low-case
+  months, a few outbreak months an order of magnitude higher), and
+  training on log1p(target) (inverted with expm1 before scoring)
+  measurably reduced MAPE (161% -> ~76%) versus training on the raw
+  target, though it slightly increased raw RMSE/R2 (a genuine trade-off
+  between percentage accuracy and absolute accuracy, not a bug).
+
+  Final XGBoost results (test set, n=90):
+    Regression, raw cases:      MAE=405.97  RMSE=1025.38  MAPE=75.93%  R2=0.746
+    Regression, incidence-based: MAE=386.09  RMSE=960.76   MAPE=75.44%  R2=0.777
+    Classification (outbreak_next_month): Accuracy=0.90  Precision=0.774
+      Recall=0.923  F1=0.842  ROC-AUC=0.926
+  The incidence-based variant was marginally but consistently better
+  and is the one carried forward for later comparisons; per-division
+  breakdown showed Dhaka's error dominating the pooled numbers in both
+  variants regardless (e.g. raw-cases MAE by division: Dhaka 1536,
+  Barishal 499, Khulna 340, Rajshahi 333, Rangpur 143, Chattogram 120,
+  Mymensingh 102, Sylhet 23 -- a ~65x spread from smallest to largest,
+  reflecting real differences in outbreak scale, not purely an
+  artifact of the model).
+
+6.3 Deep learning models (LSTM, GRU, CNN-LSTM, Attention-LSTM, Attention-ConvLSTM)
+  Each takes the previous 6 months of raw monthly series (dengue_cases,
+  8 weather variables, incidence_per_100k, monsoon_season,
+  post_monsoon_season -- no pre-computed lag/rolling columns; the point
+  of a sequence model is to let it learn that temporal structure
+  itself) and predicts next_month_incidence_per_100k, converted back to
+  case counts. Inputs are StandardScaler-normalized (scaler fit on
+  training data only). All five share one training/evaluation function
+  (dl_common.train_and_evaluate) for a fair, apples-to-apples comparison.
+
+  "Attention-ConvLSTM" naming note: the original ConvLSTM layer is
+  designed for spatial-temporal GRID data (e.g. video frames), which
+  does not apply here -- each division is a single time series of
+  feature vectors, not a spatial grid. Following common practice in
+  time-series forecasting literature, "ConvLSTM" here means a Conv1D
+  temporal-pattern extractor feeding into an LSTM, which is what
+  distinguishes it from CNN-LSTM (same idea, no attention) and
+  Attention-LSTM (attention, no Conv1D stage). This should be stated
+  plainly if asked in the defense, since it differs from the literal
+  ConvLSTM2D architecture some readers might expect from the name.
+
+  FIRST RUN -- a real problem found and fixed:
+  Training directly on the raw (un-transformed) incidence target caused
+  CNN-LSTM and Attention-ConvLSTM to fail catastrophically: MAPE of
+  868% and 956% respectively, R2 of 0.42 and 0.37 -- while LSTM/GRU/
+  Attention-LSTM were fine. Diagnosis: the more complex, Conv1D-based
+  architectures were unstable on this little data (only ~188 training
+  sequences) when trained on a heavily skewed raw target. FIX (applied
+  in dl_common.py): (1) train on log1p(incidence) instead of raw
+  incidence, inverting with expm1 before scoring -- the same fix
+  already validated for XGBoost; (2) a fixed random seed (42) for
+  reproducibility; (3) gradient clipping (Adam optimizer, clipnorm=1.0)
+  for extra training stability. This resolved the failure completely.
+
+  RESULTS AFTER THE FIX (test set, n=66; sorted by RMSE):
+    GRU:                MAE=246.82  RMSE=576.70  MAPE=53.28%  R2=0.926
+    LSTM:               MAE=318.90  RMSE=669.14  MAPE=52.31%  R2=0.901
+    Attention-ConvLSTM: MAE=324.91  RMSE=731.82  MAPE=57.30%  R2=0.882
+    CNN-LSTM:           MAE=338.18  RMSE=789.00  MAPE=45.58%  R2=0.862
+    Attention-LSTM:     MAE=360.45  RMSE=871.21  MAPE=54.50%  R2=0.832
+    XGBoost (incidence): (see 6.2)                            R2=0.777
+    XGBoost (raw cases): (see 6.2)                             R2=0.746
+  Every deep learning model outperformed both XGBoost variants -- a
+  reasonable outcome, since the sequence models learn temporal
+  structure directly from the raw monthly series instead of relying on
+  a fixed, hand-picked set of lag features.
+
+6.4 Stability check -- a critical finding (multi-seed validation)
+  Before accepting GRU as the winner, and before accepting Attention-
+  ConvLSTM's strong first-run score at face value, both were re-trained
+  with 5 different random seeds (1, 7, 42, 123, 2024), keeping the data
+  split and everything else identical:
+    GRU:                R2 mean=0.926  std=0.014  range=[0.909, 0.950]
+                         -- STABLE. Every seed gave a good result.
+    Attention-ConvLSTM:  R2 mean=0.626  std=0.239  range=[0.310, 0.878]
+                         -- UNSTABLE. 2 of 5 seeds (7 and 2024) failed
+                         outright (R2 as low as 0.31, MAPE above 250%),
+                         even with the log1p/clipnorm fix from 6.3 in
+                         place. The failed runs stopped training very
+                         early (18-20 epochs vs 43-69 for successful
+                         runs), suggesting the model occasionally lands
+                         in a bad region early in training and never
+                         recovers.
+  CONCLUSION: Attention-ConvLSTM -- the architecture originally proposed
+  as the thesis's "main model" -- is not reliably stable with the
+  current amount of training data (~188 sequences) and should not be
+  presented as the final result without further stabilization work
+  (e.g. a lower learning rate, a simpler architecture, or averaging an
+  ensemble of several seeds). GRU, in contrast, is both the most
+  accurate AND the most stable of every model tested.
+
+6.5 Final model decision
+  GRU was picked as the final model for two reasons: (1) it had the
+  best accuracy of all 7 models tested, and (2) unlike Attention-
+  ConvLSTM, that accuracy was confirmed reproducible across 5 different
+  random seeds. This is presented as a deliberate, evidence-based
+  choice, not simply "the model with the biggest R2 on one run" --
+  worth stating explicitly in the thesis, since it demonstrates
+  awareness of a real pitfall (small-data deep learning results can be
+  seed-dependent) that a purely accuracy-driven writeup would miss.
+
+
+7. EXPLAINABLE AI (XAI)
+=========================
+Three separate XAI outputs were produced, each suited to a different
+part of the project:
+
+7.1 SHAP for XGBoost (Models/results/xgboost/shap_summary_*.png)
+  Regression (incidence-based) top features, in order: incidence_per_100k
+  (current), temp_min, dengue_cases (current), temp_avg, temp_max,
+  monsoon_season, temp_avg_lag_1, wind_speed, humidity_lag_1,
+  rainfall_lag_1, cases_rolling_3_month, cases_lag_1. TEMPERATURE
+  variables dominate the case-COUNT prediction, ahead of rainfall/humidity.
+  Classification (outbreak_next_month) top features, in order:
+  incidence_per_100k (current), rainfall_lag_3, temp_avg_lag_1,
+  rainfall_lag_1, temp_max, dengue_cases, humidity, surface_pressure,
+  temp_avg, wind_speed. RAINFALL WITH A 3-MONTH LAG is the second most
+  important predictor of whether a month becomes an OUTBREAK -- this
+  directly validates the Dataset Documentation's own stated hypothesis
+  ("dengue cases may increase after rainfall with a delay of one or
+  more months").
+  Narrative for the thesis: temperature drives the MAGNITUDE of cases,
+  while delayed rainfall (specifically ~3 months) drives whether a
+  month crosses into OUTBREAK territory -- a nuanced, defensible,
+  two-part finding rather than a single "X is the most important
+  feature" statement.
+
+7.2 Attention weights for Attention-LSTM and Attention-ConvLSTM
+  (Models/results/attention_lstm/attention_importance.png and
+   Models/results/attention_convlstm/attention_importance.png)
+  Both show the same clean, monotonic pattern: the month immediately
+  before the prediction ("1 month ago") receives by far the highest
+  attention weight (~0.26-0.29), decreasing steadily to the oldest
+  month in the window ("6 months ago", ~0.09-0.14). Interpreted as:
+  the models learned that RECENT conditions matter far more than older
+  ones for next-month dengue forecasting, consistent with dengue's
+  short transmission cycle.
+
+7.3 Permutation importance for GRU (the final model)
+  (Models/explain_gru.py; Models/results/gru/feature_importance_
+   permutation.png and timestep_importance_permutation.png)
+  GRU has no built-in attention mechanism, so a model-agnostic POST-HOC
+  method was used instead: shuffle one input variable (or one whole
+  past month) at a time across the test set and measure how much worse
+  the model's RMSE gets. Larger increase = the model relies on that
+  input more. (A SHAP GradientExplainer attempt was also made as a
+  bonus and failed due to a shap/tensorflow version incompatibility --
+  handled gracefully with a try/except, and NOT needed, since
+  permutation importance already satisfies the XAI requirement on its
+  own.)
+
+  Feature importance (RMSE increase when shuffled, case-count units),
+  most to least important:
+    surface_pressure (1282), temp_min (812), temp_avg (794),
+    humidity (778), incidence_per_100k (700), dengue_cases (342),
+    monsoon_season (284), post_monsoon_season (221), temp_max (56),
+    solar_radiation (46), rainfall (40), wind_speed (-25, i.e.
+    negligible/no real importance).
+  Notable and worth discussing: surface_pressure ranks highest for GRU,
+  which is not the usual headline driver in dengue literature -- a
+  plausible explanation is that surface_pressure correlates strongly
+  with season (wet vs dry) and the model is using it as a proxy signal;
+  and rainfall barely matters directly to GRU even though it mattered a
+  lot (as a 3-month lag) to XGBoost's OUTBREAK classifier -- i.e.
+  different models pick up different, complementary signals from the
+  same data, which is itself a legitimate and interesting XAI finding.
+
+  Timestep importance (RMSE increase when shuffled), by months before
+  the predicted month:
+    6 months ago: 226   5 months ago: 266   4 months ago: 268
+    3 months ago: 370   2 months ago: 766   1 month ago: 1248
+  This is the SAME monotonic "recency matters most" pattern found via
+  attention weights in Section 7.2 -- independently confirmed here
+  using a completely different method (permutation vs. attention) on a
+  completely different model (GRU vs. the attention-based models). This
+  cross-method, cross-model agreement is a strong, citable finding.
+
+
+8. LOCAL DEMO WEBSITE
+=======================
+Location: Website/app.py (Streamlit), Website/requirements.txt
+Purpose: viva/thesis-defense demonstration only (not deployed publicly).
+
+Run with `streamlit run app.py` from the Website folder (requires GRU
+to have been trained via Models/train_gru.py first, which now also
+saves the fitted scaler alongside the model).
+
+Functionality:
+  - Pick a division and a target month; the previous 6 months of real
+    historical data auto-fill an editable table (so it doubles as a
+    "does the model match reality" check, and as a what-if scenario
+    tool if the values are edited).
+  - "Predict next month" shows: the predicted case count, the actual
+    reported count if known, a plain-language explanation card, and two
+    bar charts (which input variables mattered, which past month
+    mattered) for that SPECIFIC prediction.
+  - A full-screen blurred loading animation displays while the
+    prediction + explanation are being computed.
+
+XAI method used here is deliberately DIFFERENT from Section 7.3's
+permutation importance: permutation importance needs a KNOWN true
+answer (it measures how much error increases), which a live "what-if"
+prediction does not have. Instead, an OCCLUSION-based method is used:
+replace one input (or one whole month) with its historical average
+(mathematically just 0.0 in the already-standardized input, since
+StandardScaler centers every feature to mean 0) and measure how much
+the PREDICTION ITSELF moves. This needs no ground truth and is fast
+enough to run live on every click.
+
+The plain-language explanation is entirely template-based (string
+formatting from the numeric contributions already computed) -- no LLM
+API call is used or needed. This was a deliberate choice: a live demo
+during a defense should not depend on network access, an API key, or
+per-call cost/latency; a fixed template is instant, free, and always
+produces exactly the intended wording.
+
+
+9. WHAT WORKED / WHAT DID NOT (honest summary)
+=================================================
+WORKED WELL:
+  - Cross-checking the raw dengue sheet against year/month columns and
+    source links caught 3 genuine date-entry errors that would
+    otherwise have silently corrupted specific months' totals.
+  - Building a full calendar grid before computing any lag/rolling/
+    sequence feature correctly handled the 2020-2021 reporting gap.
+  - log1p-transforming the skewed dengue/incidence target measurably
+    improved model behavior, for both XGBoost and the deep learning
+    models.
+  - Every deep learning model beat the XGBoost benchmark once given the
+    raw monthly series directly (rather than XGBoost's hand-picked lag
+    features).
+  - Multi-seed stability checking caught a real, otherwise invisible
+    problem (Attention-ConvLSTM's ~40% failure rate) before it could be
+    reported as a solid result.
+  - Two independent XAI methods (attention weights, permutation
+    importance) on two different model families agreed on the same
+    "recency matters most" conclusion.
+
+DID NOT WORK / HAD TO BE CORRECTED:
+  - The first merging pipeline aggregated to monthly too early,
+    producing the wrong artifact (728 rows instead of a 14,430-row
+    daily file) -- caught and rewritten.
+  - Training the deep learning models on the raw (un-transformed),
+    skewed target caused 2 of 5 architectures to fail outright
+    (MAPE > 850%) -- caught and fixed with log1p + seed + gradient
+    clipping.
+  - A results-reporting bug made the train/test period look like it
+    overlapped (independently taking min/max of the year and month
+    columns, rather than from the same row) -- caught, verified there
+    was no actual leakage, and the reporting function fixed.
+  - Attention-ConvLSTM, the originally proposed "main model," turned
+    out to be unreliable across random seeds even after the above
+    fixes -- documented rather than hidden; GRU was substituted as the
+    final model on evidence, not by simply picking the architecture
+    that happened to win on one run.
+  - A bonus SHAP GradientExplainer attempt on GRU failed due to a
+    shap/tensorflow version mismatch -- handled gracefully (the script
+    does not crash) and was not needed anyway, since permutation
+    importance already provides the required explanation.
+
+
+10. KNOWN LIMITATIONS (for the thesis's Limitations section)
+================================================================
+  - Small usable sample size: only ~50-60 calendar months of reliable
+    data per division after accounting for the 2020-2021 gap, and only
+    287 valid 6-month sequences overall for the deep learning models --
+    this is the single biggest constraint on how much further accuracy
+    can be squeezed out, and is an intrinsic property of the available
+    DGHS reporting history, not a modeling shortcoming.
+  - daily_deaths was excluded from the entire pipeline by decision
+    (too sparse, ~93% missing) even though it appears in the original
+    thesis report's planned dataset structure -- should be mentioned if
+    a reader compares this work against that report.
+  - MAPE is unstable and can look alarmingly large for divisions with
+    naturally low case counts (a small absolute miss becomes a huge
+    percentage error) -- reported alongside MAE/RMSE/R2, never alone,
+    for this reason.
+  - The outbreak_next_month classification threshold (division-wise
+    75th percentile) is currently computed over the full available
+    history rather than training data only; a fully leakage-free
+    evaluation would recompute it from the training split alone.
+  - Attention-ConvLSTM's instability (Section 6.4) means the thesis's
+    originally planned "main model" is not the one carried forward as
+    the final result -- GRU is, on evidence of both accuracy and
+    stability. This is a legitimate, defensible outcome of the
+    experiment, not a failure of the project, but the narrative should
+    be adjusted accordingly rather than forcing the original plan.
+  - The GRU SHAP attempt (GradientExplainer) did not run successfully
+    in this environment; permutation importance was used instead and
+    is equally valid, but a reader expecting a SHAP plot for every
+    model should be told why GRU's explanation looks different from
+    XGBoost's.
+
+
+11. SUGGESTED FUTURE WORK
+============================
+  - Stabilize Attention-ConvLSTM (lower learning rate, simpler Conv1D
+    stage, or report an ensemble average across several seeds) if it
+    is to be presented as a headline model rather than a secondary
+    comparison point.
+  - Recompute the outbreak threshold from training data only, for a
+    fully leakage-free classification evaluation.
+  - Extend the demo website beyond a local Streamlit app if a public-
+    facing deployment is ever wanted (would need a proper backend, and
+    a decision on hosting, which was explicitly out of scope here since
+    this was built as a viva/defense-only local demo).
+  - As more DGHS data accumulates in future years, especially if the
+    2020-2021-style reporting gap does not recur, revisit sequence
+    length (currently 6 months, chosen specifically because 12 months
+    would leave too few gap-free windows) and re-evaluate whether
+    Attention-ConvLSTM becomes more stable with more training data.
