@@ -1,0 +1,16 @@
+{
+  "Accuracy": 0.9,
+  "Precision": 0.7741935483870968,
+  "Recall": 0.9230769230769231,
+  "F1": 0.8421052631578947,
+  "ROC_AUC": 0.9260817307692308,
+  "n_train": 322,
+  "n_test": 90,
+  "positive_rate_train": 0.2701863354037267,
+  "positive_rate_test": 0.28888888888888886,
+  "threshold_mode": "full_history",
+  "TP": 24,
+  "FN": 2,
+  "FP": 7,
+  "TN": 57
+}

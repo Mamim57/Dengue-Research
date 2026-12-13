@@ -37,9 +37,20 @@ Requires GRU to have been trained at least once with the CURRENT
 dl_common.py (which now saves Models/results/gru/model.keras) --
 re-run train_gru.py first if that file doesn't exist yet.
 
-NOTE: This script is written to be run manually later, e.g.:
-    python "explain_gru.py"
-It has NOT been executed as part of writing it.
+UPDATE (pre-defence review): the final model is now the 5-seed GRU
+ensemble WITH the division one-hot input (train_gru_ensemble.py).
+    python explain_gru.py             -> explains the final ensemble
+        * the 8 division one-hot columns are shuffled TOGETHER as one
+          grouped feature "division (one-hot)", so its importance is
+          reported once, next to the 12 inputs
+        * the timestep analysis shuffles only the 12 climate/dengue
+          inputs of that month (the division stays attached to its row)
+        * also writes feature_importance_per_seed.csv: the same analysis
+          for each of the 5 GRUs separately, with the rank of every
+          feature, to show which conclusions hold for every seed
+        Outputs -> results/with_division/gru_ensemble/
+    python explain_gru.py --original  -> the original analysis of the
+        single GRU without division (results/gru/), as in the draft
 
 Requires: tensorflow, scikit-learn, pandas, numpy, matplotlib
     (shap is optional -- only used for the bonus plot)
@@ -61,8 +72,11 @@ from sequence_utils import (
     SEQUENCE_FEATURES,
 )
 
-RESULTS_DIR = Path(__file__).resolve().parent / "results" / "gru"
-MODEL_PATH = RESULTS_DIR / "model.keras"
+ORIGINAL_DIR = Path(__file__).resolve().parent / "results" / "gru"
+ENSEMBLE_DIR = Path(__file__).resolve().parent / "results" / "with_division" / "gru_ensemble"
+RESULTS_DIR = ORIGINAL_DIR
+MODEL_PATH = ORIGINAL_DIR / "model.keras"
+DIVISION_GROUP = "division (one-hot)"
 
 N_REPEATS = 20  # repeated random shuffles per feature/timestep, averaged
                 # to reduce noise from any single unlucky/lucky shuffle
@@ -218,5 +232,128 @@ def main():
     print(f"\nAll XAI outputs saved under {RESULTS_DIR}")
 
 
+
+# --------------------------------------------------------------------
+# Final model: 5-seed ensemble with division input
+# --------------------------------------------------------------------
+class MeanEnsemble:
+    """Minimal model-like wrapper: predict() returns log1p of the MEAN
+    case-count-scale incidence of all members, so cases_rmse() above
+    scores exactly the ensemble forecast used in train_gru_ensemble.py
+    (mean of the members' clipped incidence forecasts)."""
+
+    def __init__(self, models):
+        self.models = models
+
+    def predict(self, X, verbose=0):
+        inc = [np.clip(np.expm1(m.predict(X, verbose=0).reshape(-1)), 0, None) for m in self.models]
+        return np.log1p(np.mean(inc, axis=0)).reshape(-1, 1)
+
+
+def grouped_feature_importance(model, X_test, meta_test, baseline_rmse, rng):
+    """12 base inputs one by one + the division one-hot block as one group."""
+    from sequence_utils import DIVISION_FEATURES
+    n_base = len(SEQUENCE_FEATURES)
+    groups = [(name, [i]) for i, name in enumerate(SEQUENCE_FEATURES)]
+    groups.append((DIVISION_GROUP, list(range(n_base, n_base + len(DIVISION_FEATURES)))))
+    rows = []
+    for name, cols in groups:
+        increases = []
+        for _ in range(N_REPEATS):
+            X_perm = X_test.copy()
+            order = rng.permutation(len(X_perm))
+            X_perm[:, :, cols] = X_test[order][:, :, cols]
+            increases.append(cases_rmse(model, X_perm, meta_test) - baseline_rmse)
+        rows.append({"feature": name,
+                     "rmse_increase_mean": float(np.mean(increases)),
+                     "rmse_increase_std": float(np.std(increases))})
+    out = pd.DataFrame(rows).sort_values("rmse_increase_mean", ascending=False).reset_index(drop=True)
+    out["rank"] = np.arange(1, len(out) + 1)
+    return out
+
+
+def base_timestep_importance(model, X_test, meta_test, baseline_rmse, rng, seq_len):
+    n_base = len(SEQUENCE_FEATURES)
+    rows = []
+    for t in range(seq_len):
+        increases = []
+        for _ in range(N_REPEATS):
+            X_perm = X_test.copy()
+            order = rng.permutation(len(X_perm))
+            X_perm[:, t, :n_base] = X_test[order, t, :n_base]
+            increases.append(cases_rmse(model, X_perm, meta_test) - baseline_rmse)
+        rows.append({"months_ago": seq_len - t,
+                     "rmse_increase_mean": float(np.mean(increases)),
+                     "rmse_increase_std": float(np.std(increases))})
+    return pd.DataFrame(rows).sort_values("months_ago", ascending=False).reset_index(drop=True)
+
+
+def main_ensemble():
+    import json
+    from sequence_utils import prepare_dl_data
+    cfg_path = ENSEMBLE_DIR / "ensemble_config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"{cfg_path} not found -- run train_gru_ensemble.py first.")
+    with open(cfg_path) as f:
+        cfg = json.load(f)
+    members = [tf.keras.models.load_model(ENSEMBLE_DIR / name) for name in cfg["model_files"]]
+    ensemble = MeanEnsemble(members)
+
+    data = prepare_dl_data(use_division=True)
+    X_test, meta_test = data["X_test"], data["meta_test"]
+
+    baseline = cases_rmse(ensemble, X_test, meta_test)
+    print(f"Ensemble baseline test RMSE (cases): {baseline:.2f}")
+
+    feat = grouped_feature_importance(ensemble, X_test, meta_test, baseline, np.random.default_rng(42))
+    feat.to_csv(ENSEMBLE_DIR / "feature_importance_permutation.csv", index=False)
+    print("\nFeature importance, ensemble (RMSE increase when shuffled):")
+    print(feat.round(1).to_string(index=False))
+
+    plt.figure(figsize=(7, 5.4))
+    plt.barh(feat["feature"][::-1], feat["rmse_increase_mean"][::-1], xerr=feat["rmse_increase_std"][::-1])
+    plt.xlabel("RMSE increase when shuffled (case-count units)")
+    plt.title("GRU ensemble (+ division): feature importance (permutation)")
+    plt.tight_layout()
+    plt.savefig(ENSEMBLE_DIR / "feature_importance_permutation.png", dpi=150)
+    plt.close()
+
+    steps = base_timestep_importance(ensemble, X_test, meta_test, baseline, np.random.default_rng(42),
+                                     X_test.shape[1])
+    steps.to_csv(ENSEMBLE_DIR / "timestep_importance_permutation.csv", index=False)
+    print("\nWhich past month matters most (ensemble):")
+    print(steps.round(1).to_string(index=False))
+
+    plt.figure()
+    plt.bar([str(m) for m in steps["months_ago"]], steps["rmse_increase_mean"], yerr=steps["rmse_increase_std"])
+    plt.xlabel("months before the predicted month")
+    plt.ylabel("RMSE increase when shuffled (case-count units)")
+    plt.title("GRU ensemble (+ division): which past months matter most")
+    plt.tight_layout()
+    plt.savefig(ENSEMBLE_DIR / "timestep_importance_permutation.png", dpi=150)
+    plt.close()
+
+    # same feature analysis for every member separately -> rank stability
+    per_seed = []
+    for seed, m in zip(cfg["seeds"], members):
+        b = cases_rmse(m, X_test, meta_test)
+        fi = grouped_feature_importance(m, X_test, meta_test, b, np.random.default_rng(42))
+        fi.insert(0, "seed", seed)
+        per_seed.append(fi)
+    per_seed = pd.concat(per_seed, ignore_index=True)
+    per_seed.to_csv(ENSEMBLE_DIR / "feature_importance_per_seed.csv", index=False)
+    rank_table = per_seed.pivot(index="feature", columns="seed", values="rank")
+    rank_table["mean_rank"] = rank_table.mean(axis=1)
+    rank_table = rank_table.sort_values("mean_rank")
+    rank_table.to_csv(ENSEMBLE_DIR / "feature_rank_per_seed.csv")
+    print("\nRank of each feature in each of the 5 GRUs (1 = most important):")
+    print(rank_table.round(1).to_string())
+    print(f"\nAll XAI outputs saved under {ENSEMBLE_DIR}")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--original" in sys.argv[1:]:
+        main()
+    else:
+        main_ensemble()

@@ -1,0 +1,43 @@
+{
+  "seeds": [
+    1,
+    7,
+    42,
+    123,
+    2024
+  ],
+  "model_files": [
+    "seed_1.keras",
+    "seed_7.keras",
+    "seed_42.keras",
+    "seed_123.keras",
+    "seed_2024.keras"
+  ],
+  "sequence_length": 6,
+  "base_features": [
+    "dengue_cases",
+    "temp_avg",
+    "temp_min",
+    "temp_max",
+    "rainfall",
+    "humidity",
+    "wind_speed",
+    "surface_pressure",
+    "solar_radiation",
+    "incidence_per_100k",
+    "monsoon_season",
+    "post_monsoon_season"
+  ],
+  "divisions": [
+    "Barishal",
+    "Chattogram",
+    "Dhaka",
+    "Khulna",
+    "Mymensingh",
+    "Rajshahi",
+    "Rangpur",
+    "Sylhet"
+  ],
+  "combine": "mean of per-seed case-count forecasts",
+  "target": "log1p(incidence_per_100k) of the month after the window"
+}

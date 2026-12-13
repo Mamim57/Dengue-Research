@@ -21,9 +21,17 @@ model, and StandardScaler centers every feature to mean 0, replacing a
 (scaled) feature's value with 0.0 is precisely "replace it with its
 historical average" -- no separate lookup table needed.
 
+Model (updated after the pre-defence review): a 5-seed ENSEMBLE of the
+GRU that also receives the division as a one-hot input
+(Models/train_gru_ensemble.py). The forecast is the mean of the five
+GRUs' case-count forecasts. The division one-hot is not standardized and
+is never occluded -- it identifies WHICH division is being forecast, it
+is not a driver -- so occlusion still explains the 12 climate/dengue
+inputs exactly as before. If the ensemble files are missing, the app
+falls back to the original single GRU (Models/results/gru/).
+
 UI redesign note: only the presentation layer changed (layout, cards,
-charts, labels). The prediction + occlusion logic is identical to the
-original version, kept in app_original_backup.py.
+charts, labels). The original UI is kept in app_original_backup.py.
 
 Requires: streamlit, tensorflow, scikit-learn, joblib, pandas, numpy, altair
 """
@@ -42,11 +50,14 @@ import tensorflow as tf
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "Models"
 sys.path.insert(0, str(MODELS_DIR))
-from sequence_utils import load_full_grid, SEQUENCE_FEATURES, SEQUENCE_LENGTH  # noqa: E402
+from sequence_utils import (  # noqa: E402
+    load_full_grid, division_onehot, SEQUENCE_FEATURES, SEQUENCE_LENGTH,
+)
 
-MODEL_PATH = MODELS_DIR / "results" / "gru" / "model.keras"
-SCALER_PATH = MODELS_DIR / "results" / "gru" / "scaler.joblib"
-METRICS_PATH = MODELS_DIR / "results" / "gru" / "metrics.json"
+ENSEMBLE_DIR = MODELS_DIR / "results" / "with_division" / "gru_ensemble"
+ENSEMBLE_CONFIG_PATH = ENSEMBLE_DIR / "ensemble_config.json"
+# Original single GRU without division input (fallback only)
+LEGACY_DIR = MODELS_DIR / "results" / "gru"
 
 MIN_LOADING_SECONDS = 0.7  # keep the loading animation visible at least this long
 
@@ -178,31 +189,39 @@ st.markdown(
 # ====================================================================
 @st.cache_resource
 def load_artifacts():
-    if not MODEL_PATH.exists() or not SCALER_PATH.exists():
-        st.error(
-            f"Missing {MODEL_PATH.name} or {SCALER_PATH.name} under "
-            f"{MODEL_PATH.parent}. Run `python train_gru.py` in the "
-            f"Models folder first (with the current train_gru.py, which "
-            f"saves both files)."
-        )
-        st.stop()
-    model = tf.keras.models.load_model(MODEL_PATH)
-    scaler = joblib.load(SCALER_PATH)
-    grid = load_full_grid()
-    return model, scaler, grid
+    """Returns (models, scaler, grid, uses_division, metrics_path)."""
+    if ENSEMBLE_CONFIG_PATH.exists():
+        with open(ENSEMBLE_CONFIG_PATH) as f:
+            cfg = json.load(f)
+        if cfg["base_features"] != SEQUENCE_FEATURES:
+            st.error("Ensemble feature order does not match sequence_utils.SEQUENCE_FEATURES.")
+            st.stop()
+        models = [tf.keras.models.load_model(ENSEMBLE_DIR / name) for name in cfg["model_files"]]
+        scaler = joblib.load(ENSEMBLE_DIR / "scaler.joblib")
+        return models, scaler, load_full_grid(), True, ENSEMBLE_DIR / "metrics.json"
+    if (LEGACY_DIR / "model.keras").exists() and (LEGACY_DIR / "scaler.joblib").exists():
+        models = [tf.keras.models.load_model(LEGACY_DIR / "model.keras")]
+        scaler = joblib.load(LEGACY_DIR / "scaler.joblib")
+        return models, scaler, load_full_grid(), False, LEGACY_DIR / "metrics.json"
+    st.error(
+        "No trained model found. Run `python train_gru_ensemble.py` in the "
+        "Models folder first."
+    )
+    st.stop()
 
 
 @st.cache_data
-def load_metrics():
+def load_metrics(path: str):
     try:
-        with open(METRICS_PATH) as f:
+        with open(path) as f:
             return json.load(f)
     except Exception:
         return None
 
 
-model, scaler, grid = load_artifacts()
-metrics = load_metrics()
+models, scaler, grid, USES_DIVISION, metrics_path = load_artifacts()
+metrics = load_metrics(str(metrics_path))
+MODEL_LABEL = f"GRU ensemble ({len(models)} seeds)" if len(models) > 1 else "GRU"
 divisions = sorted(grid["division"].unique())
 
 
@@ -223,11 +242,18 @@ def find_target_options(division: str):
     return g, options
 
 
-def predict_cases(x_seq_scaled: np.ndarray, population: float) -> float:
-    """x_seq_scaled: (SEQUENCE_LENGTH, n_features), already scaled."""
-    pred_log = model.predict(x_seq_scaled[np.newaxis, :, :], verbose=0)[0, 0]
-    pred_incidence = max(0.0, float(np.expm1(pred_log)))
-    return pred_incidence / 100000 * population
+def predict_cases_batch(x_batch_scaled: np.ndarray, division: str, population: float) -> np.ndarray:
+    """x_batch_scaled: (n, SEQUENCE_LENGTH, 12), already scaled. Adds the
+    division one-hot (if the model uses it), runs every ensemble member
+    and returns the mean case-count forecast for each of the n inputs."""
+    x = np.asarray(x_batch_scaled, dtype=float)
+    if USES_DIVISION:
+        x = np.concatenate([x, division_onehot([division] * len(x), x.shape[1])], axis=2)
+    per_model = []
+    for m in models:
+        pred_log = m.predict(x, verbose=0).reshape(-1)
+        per_model.append(np.clip(np.expm1(pred_log), 0, None) / 100000 * population)
+    return np.mean(per_model, axis=0)
 
 
 # ====================================================================
@@ -464,7 +490,7 @@ def section(no: str, title: str):
 # ====================================================================
 # Header
 # ====================================================================
-r2 = f"{metrics['R2']:.3f}" if metrics else "0.93"
+r2 = f"{metrics['R2']:.3f}" if metrics else "–"
 mae = f"{metrics['MAE']:,.0f}" if metrics else "–"
 rmse = f"{metrics['RMSE']:,.0f}" if metrics else "–"
 n_test = f"{metrics['n_test']}" if metrics else "–"
@@ -474,12 +500,12 @@ st.markdown(
     <div class="hdr">
       <div class="over">Climate-informed disease forecasting &nbsp;·&nbsp; Explainable AI</div>
       <h1>Division-wise Dengue Forecasting in Bangladesh</h1>
-      <p>A GRU neural network forecasts next month's dengue cases for each of the eight divisions from the
+      <p>An ensemble of five GRU neural networks forecasts next month's dengue cases for each of the eight divisions from the
          preceding {SEQUENCE_LENGTH} months of climate and surveillance data, and explains which inputs drove
          each forecast.</p>
     </div>
     <div class="kpis">
-      <div class="kpi"><div class="k">Model</div><div class="v">GRU</div><div class="s">Recurrent neural network</div></div>
+      <div class="kpi"><div class="k">Model</div><div class="v">GRU</div><div class="s">{"5-seed ensemble" if len(models) > 1 else "Recurrent neural network"}</div></div>
       <div class="kpi"><div class="k">R² (test)</div><div class="v">{r2}</div><div class="s">Variance explained</div></div>
       <div class="kpi"><div class="k">MAE (test)</div><div class="v">{mae}</div><div class="s">Avg. error in cases</div></div>
       <div class="kpi"><div class="k">RMSE (test)</div><div class="v">{rmse}</div><div class="s">{n_test} held-out forecasts</div></div>
@@ -520,8 +546,8 @@ with st.sidebar:
     st.markdown(
         f"""
         <div class="sb-list">
-          <div><span>Architecture</span><span>GRU (32) + Dense</span></div>
-          <div><span>Input window</span><span>{SEQUENCE_LENGTH} months × {len(SEQUENCE_FEATURES)} features</span></div>
+          <div><span>Architecture</span><span>GRU (32) + Dense{" ×" + str(len(models)) if len(models) > 1 else ""}</span></div>
+          <div><span>Input window</span><span>{SEQUENCE_LENGTH} months × {len(SEQUENCE_FEATURES)} features{" + division" if USES_DIVISION else ""}</span></div>
           <div><span>Target</span><span>Next-month cases</span></div>
           <div><span>Train / test split</span><span>Chronological</span></div>
           <div><span>Explanation</span><span>Occlusion</span></div>
@@ -596,21 +622,28 @@ if predict_clicked:
     )
 
     x_scaled = scaler.transform(x_raw)
-    predicted_cases = predict_cases(x_scaled, population)
 
     # --- Occlusion-based local explanation (see module docstring) ---
-    feature_contrib = []
-    for f_idx, name in enumerate(SEQUENCE_FEATURES):
+    # All variants go through the models in ONE batch: [original,
+    # each feature set to its training mean, each month set to its
+    # training mean]. Only the 12 scaled inputs are occluded; the
+    # division one-hot is added inside predict_cases_batch unchanged.
+    variants = [x_scaled]
+    for f_idx in range(len(SEQUENCE_FEATURES)):
         x_mod = x_scaled.copy()
         x_mod[:, f_idx] = 0.0
-        feature_contrib.append(predicted_cases - predict_cases(x_mod, population))
-
-    month_contrib = []
+        variants.append(x_mod)
     for t in range(SEQUENCE_LENGTH):
         x_mod = x_scaled.copy()
         x_mod[t, :] = 0.0
-        months_ago = SEQUENCE_LENGTH - t
-        month_contrib.append((months_ago, predicted_cases - predict_cases(x_mod, population)))
+        variants.append(x_mod)
+    preds = predict_cases_batch(np.stack(variants), division, population)
+
+    predicted_cases = float(preds[0])
+    n_f = len(SEQUENCE_FEATURES)
+    feature_contrib = [predicted_cases - float(p) for p in preds[1:1 + n_f]]
+    month_contrib = [(SEQUENCE_LENGTH - t, predicted_cases - float(preds[1 + n_f + t]))
+                     for t in range(SEQUENCE_LENGTH)]
 
     elapsed = time.monotonic() - loading_started_at
     if elapsed < MIN_LOADING_SECONDS:
@@ -623,8 +656,9 @@ if predict_clicked:
 
 FOOTER = (
     '<div class="foot"><b>Data:</b> DGHS daily dengue reports (Aug 2019 – Jul 2026), NASA POWER daily climate '
-    'variables, BBS Population Census 2022. &nbsp;<b>Method:</b> GRU trained on log-transformed incidence per '
-    f'100k with a chronological train/test split; {SEQUENCE_LENGTH}-month input window. &nbsp;<b>Explanation:</b> '
+    'variables, BBS Population Census 2022. &nbsp;<b>Method:</b> mean of five GRUs (seeds 1, 7, 42, 123, 2024) trained on '
+    f'log-transformed incidence per 100k, with the division as a one-hot input and a chronological '
+    f'train/test split; {SEQUENCE_LENGTH}-month input window. &nbsp;<b>Explanation:</b> '
     'occlusion-based local attribution, where each input is replaced by its training mean and the change in the '
     'forecast is measured. &nbsp;<b>High-case threshold:</b> 75th percentile of the division\'s monthly cases.</div>'
 )
@@ -669,7 +703,7 @@ st.markdown(
     f"""
     <div class="cards">
       <div class="card"><div class="label"><span class="key" style="background:{C_PRED}"></span>Predicted cases</div>
-        <div class="value">{predicted_cases:,.0f}</div><div class="note">GRU model forecast</div></div>
+        <div class="value">{predicted_cases:,.0f}</div><div class="note">{MODEL_LABEL} forecast</div></div>
       <div class="card"><div class="label"><span class="key" style="background:{C_ACTUAL}"></span>Reported cases</div>
         <div class="value">{actual_txt}</div><div class="note">{actual_note}</div></div>
       <div class="card"><div class="label">Forecast error</div>

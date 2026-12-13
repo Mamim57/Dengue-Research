@@ -145,7 +145,7 @@ def chronological_split_sequences(X: np.ndarray, y: np.ndarray, meta: pd.DataFra
 
 
 def chronological_train_val_split(X: np.ndarray, y: np.ndarray, meta: pd.DataFrame,
-                                   val_fraction: float = 0.15):
+                                   val_fraction: float = 0.15, return_meta: bool = False):
     """Carve a validation set out of the tail of the TRAINING period only
     (for early stopping) -- keeps the real test set completely untouched
     and still respects time order (no shuffling)."""
@@ -155,6 +155,10 @@ def chronological_train_val_split(X: np.ndarray, y: np.ndarray, meta: pd.DataFra
 
     n_val = max(1, int(len(X) * val_fraction))
     n_train = len(X) - n_val
+    if return_meta:
+        return (X[:n_train], y[:n_train], X[n_train:], y[n_train:],
+                meta.iloc[:n_train].reset_index(drop=True),
+                meta.iloc[n_train:].reset_index(drop=True))
     return X[:n_train], y[:n_train], X[n_train:], y[n_train:]
 
 
@@ -172,3 +176,70 @@ def scale_sequences(X_train: np.ndarray, *other_arrays: np.ndarray):
 
     scaled = [_apply(X_train)] + [_apply(X) for X in other_arrays]
     return (*scaled, scaler)
+
+
+# --------------------------------------------------------------------
+# Division input (added after the supervisor's review)
+# --------------------------------------------------------------------
+# Without this, a model only sees the 12 weather/dengue series and has
+# to work out WHICH division a window belongs to indirectly -- surface
+# pressure (Sylhet's is clearly lower than every other division's) is
+# an easy proxy for that, which can make pressure look important for
+# the wrong reason. Giving the division explicitly as a one-hot input
+# removes that shortcut, so the remaining feature importance reflects
+# the variables' own contribution.
+#
+# The one-hot block is appended AFTER the 12 standardized features, is
+# NOT standardized itself (it is already 0/1), and is repeated at every
+# timestep of the window (the division does not change within a window).
+DIVISIONS = ["Barishal", "Chattogram", "Dhaka", "Khulna",
+             "Mymensingh", "Rajshahi", "Rangpur", "Sylhet"]
+DIVISION_FEATURES = [f"division_{d}" for d in DIVISIONS]
+
+
+def division_onehot(divisions, seq_len: int = SEQUENCE_LENGTH) -> np.ndarray:
+    """(n, seq_len, len(DIVISIONS)) one-hot block for a list of division names."""
+    divisions = list(divisions)
+    oh = np.zeros((len(divisions), seq_len, len(DIVISIONS)), dtype=float)
+    for i, d in enumerate(divisions):
+        if d not in DIVISIONS:
+            raise ValueError(f"Unknown division {d!r}; expected one of {DIVISIONS}")
+        oh[i, :, DIVISIONS.index(d)] = 1.0
+    return oh
+
+
+def add_division_onehot(X: np.ndarray, meta: pd.DataFrame) -> np.ndarray:
+    """Append the division one-hot block to already-scaled sequences."""
+    if len(X) != len(meta):
+        raise ValueError("X and meta must have the same number of rows")
+    return np.concatenate([X, division_onehot(meta["division"], X.shape[1])], axis=2)
+
+
+def prepare_dl_data(use_division: bool = True, seq_len: int = SEQUENCE_LENGTH):
+    """Builds the exact train/val/test arrays every deep model uses:
+    chronological 80/20 test split by target month, last 15% of the
+    training period as validation, StandardScaler fitted on training
+    data only (12 base features), then -- if use_division -- the
+    unscaled division one-hot appended. Returns a dict."""
+    df = load_full_grid()
+    X, y, meta = build_sequences(df, seq_len=seq_len)
+
+    X_train_full, y_train_full, meta_train_full, X_test, y_test, meta_test =         chronological_split_sequences(X, y, meta, test_fraction=0.2)
+    X_train, y_train, X_val, y_val, meta_train, meta_val = chronological_train_val_split(
+        X_train_full, y_train_full, meta_train_full, val_fraction=0.15, return_meta=True
+    )
+    X_train, X_val, X_test, scaler = scale_sequences(X_train, X_val, X_test)
+
+    if use_division:
+        X_train = add_division_onehot(X_train, meta_train)
+        X_val = add_division_onehot(X_val, meta_val)
+        X_test = add_division_onehot(X_test, meta_test)
+
+    feature_names = SEQUENCE_FEATURES + (DIVISION_FEATURES if use_division else [])
+    return {
+        "X_train": X_train, "y_train": y_train, "meta_train": meta_train,
+        "X_val": X_val, "y_val": y_val, "meta_val": meta_val,
+        "X_test": X_test, "y_test": y_test, "meta_test": meta_test,
+        "scaler": scaler, "feature_names": feature_names,
+        "use_division": use_division,
+    }

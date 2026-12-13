@@ -138,6 +138,10 @@ def add_targets(grid: pd.DataFrame) -> pd.DataFrame:
     # convenience. For a rigorous train/test evaluation later, recompute
     # this threshold using TRAINING rows only, to avoid leaking
     # information about future months into the threshold.
+    # DONE: Models/train_xgboost.py now recomputes this label from
+    # training months only before training/evaluating the outbreak
+    # classifier (THRESHOLD_MODE = "train_only"); the full-history column
+    # below is kept in the dataset only for backward compatibility.
     thresholds = grid.groupby("division")["dengue_cases"].transform(
         lambda s: s.quantile(OUTBREAK_PERCENTILE)
     )

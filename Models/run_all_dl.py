@@ -6,14 +6,19 @@ comparison against XGBoost:
     3. train_cnn_lstm.py
     4. train_attention_lstm.py
     5. train_attention_convlstm.py
-    6. compare_all_models.py
+    6. train_gru_ensemble.py   (final model: 5-seed GRU + division)
+    7. compare_all_models.py
+
+By default the deep models get the division one-hot input (results in
+results/with_division/). `python run_all_dl.py --no-division` re-runs the
+original setup of the defence draft instead (results/<model>/) and skips
+the ensemble.
 
 Run manually when ready (train_xgboost.py should already have been run
 at least once so compare_all_models.py has something to compare against):
     python "run_all_dl.py"
 
-NOTE: This file has NOT been executed. Nothing runs until you run it
-yourself. Each deep learning model can take a few minutes to train.
+Each deep learning model can take a few minutes to train.
 """
 
 import importlib.util
@@ -25,6 +30,7 @@ SCRIPTS = [
     "train_cnn_lstm.py",
     "train_attention_lstm.py",
     "train_attention_convlstm.py",
+    "train_gru_ensemble.py",
     "compare_all_models.py",
 ]
 
@@ -37,8 +43,12 @@ def run_script(path: Path):
 
 
 def main():
+    import sys
     here = Path(__file__).resolve().parent
+    no_div = "--no-division" in sys.argv[1:]
     for name in SCRIPTS:
+        if no_div and name == "train_gru_ensemble.py":
+            continue
         print(f"\n=== Running {name} ===")
         run_script(here / name)
 

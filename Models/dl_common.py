@@ -161,6 +161,78 @@ def mape(y_true, y_pred) -> float:
     return float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100)
 
 
+def fit_model(model, X_train, y_train, X_val, y_val,
+              epochs: int = 200, batch_size: int = 16, patience: int = 15):
+    """Compile + fit on log1p(incidence) with the shared settings (Adam
+    with clipnorm=1.0, MSE, early stopping on val_loss restoring the
+    best weights). Returns the Keras History."""
+    model.compile(optimizer=tf.keras.optimizers.Adam(clipnorm=1.0), loss="mse", metrics=["mae"])
+    early_stop = tf.keras.callbacks.EarlyStopping(
+        monitor="val_loss", patience=patience, restore_best_weights=True
+    )
+    return model.fit(
+        X_train, np.log1p(y_train),
+        validation_data=(X_val, np.log1p(y_val)),
+        epochs=epochs, batch_size=batch_size, callbacks=[early_stop], verbose=0,
+    )
+
+
+def predict_cases(model, X: np.ndarray, meta: pd.DataFrame) -> np.ndarray:
+    """Model output (log1p incidence) -> case counts, clipped at 0."""
+    pred_log = model.predict(X, verbose=0).reshape(-1)
+    pred_incidence = np.clip(np.expm1(pred_log), a_min=0, a_max=None)
+    return pred_incidence / 100000 * meta["population_2022"].to_numpy()
+
+
+def case_metrics(actual_cases, pred_cases) -> dict:
+    return {
+        "MAE": float(mean_absolute_error(actual_cases, pred_cases)),
+        "RMSE": float(np.sqrt(mean_squared_error(actual_cases, pred_cases))),
+        "MAPE": mape(actual_cases, pred_cases),
+        "R2": float(r2_score(actual_cases, pred_cases)),
+    }
+
+
+def results_dir_for(model_name: str, use_division: bool) -> Path:
+    """Original (no-division) results stay in results/<model>/ exactly as
+    reported in the defence draft; division-input results go to
+    results/with_division/<model>/ so both versions sit side by side."""
+    if use_division:
+        return RESULTS_BASE_DIR / "with_division" / model_name
+    return RESULTS_BASE_DIR / model_name
+
+
+def run_model(model_name: str, builder, use_division: bool = True, seed: int = SEED,
+              save_scaler: bool = False):
+    """Shared main() body for every train_<model>.py script."""
+    import joblib
+    from sequence_utils import prepare_dl_data, SEQUENCE_LENGTH
+
+    data = prepare_dl_data(use_division=use_division)
+    results_dir = results_dir_for(model_name, use_division)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[{model_name}] division input: {use_division}  ->  {results_dir}")
+    print(f"Train: {len(data['X_train'])}  Val: {len(data['X_val'])}  Test: {len(data['X_test'])}  "
+          f"features per timestep: {data['X_train'].shape[-1]}")
+    if save_scaler:
+        joblib.dump(data["scaler"], results_dir / "scaler.joblib")
+
+    tf.keras.utils.set_random_seed(seed)
+    model, attention_model = builder(SEQUENCE_LENGTH, data["X_train"].shape[-1])
+    return train_and_evaluate(
+        model_name, model, data["X_train"], data["y_train"], data["X_val"], data["y_val"],
+        data["X_test"], data["meta_test"], attention_model=attention_model,
+        results_dir=results_dir,
+    )
+
+
+def parse_division_flag() -> bool:
+    """`python train_x.py` -> with division (default);
+    `python train_x.py --no-division` -> original setup from the draft."""
+    import sys
+    return "--no-division" not in sys.argv[1:]
+
+
 def train_and_evaluate(
     model_name: str,
     model: tf.keras.Model,
@@ -171,8 +243,9 @@ def train_and_evaluate(
     epochs: int = 200,
     batch_size: int = 16,
     patience: int = 15,
+    results_dir: Path = None,
 ):
-    results_dir = RESULTS_BASE_DIR / model_name
+    results_dir = Path(results_dir) if results_dir is not None else RESULTS_BASE_DIR / model_name
     results_dir.mkdir(parents=True, exist_ok=True)
 
     # Same fix applied to the XGBoost regression models: incidence_per_100k

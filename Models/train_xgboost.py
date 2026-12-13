@@ -49,6 +49,46 @@ from data_utils import (
 )
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results" / "xgboost"
+FULL_GRID_PATH = Path(__file__).resolve().parent.parent / "Datasets" / "Monthly_Features_Full.csv"
+OUTBREAK_PERCENTILE = 0.75
+
+# XGBoost's result depends slightly on the number of CPU threads (row/
+# column subsampling and histogram building are split per thread), so
+# n_jobs=-1 gives different numbers on machines with different core
+# counts. Fixed to 4 -- the setting that reproduces the original results
+# exactly (incidence R2 0.777, MAE 386) on any machine.
+XGB_N_JOBS = 4
+
+# Outbreak label threshold.
+#   "train_only" (default): each division's 75th percentile of monthly
+#       dengue_cases is computed from TRAINING months only, so nothing
+#       from the test period influences the labels the model is scored
+#       against (fix requested at the pre-defence review).
+#   "full_history": the original label from 05_feature_engineering.py
+#       (percentile over ALL months, incl. the test months). Kept only to
+#       reproduce the numbers in the first draft:
+#           python train_xgboost.py --full-history-threshold
+THRESHOLD_MODE = "train_only"
+
+
+def train_only_outbreak_thresholds(train: pd.DataFrame) -> pd.Series:
+    """Per-division 75th percentile of monthly dengue_cases, using only
+    months up to the last TRAINING target month (the month after the
+    last training input row -- its case count is that row's label, so it
+    is already training information). Same data source and percentile
+    as 05_feature_engineering.py, just restricted in time."""
+    grid = pd.read_csv(FULL_GRID_PATH)
+    last_train_target = int((train["year"] * 12 + train["month"]).max()) + 1
+    in_train = (grid["year"] * 12 + grid["month"]) <= last_train_target
+    return grid[in_train].groupby("division")["dengue_cases"].quantile(OUTBREAK_PERCENTILE)
+
+
+def relabel_outbreak(d: pd.DataFrame, thresholds: pd.Series) -> pd.DataFrame:
+    d = d.copy()
+    y = (d["next_month_dengue_cases"] > d["division"].map(thresholds)).astype(float)
+    y[d["next_month_dengue_cases"].isna()] = np.nan
+    d[TARGET_CLASSIFICATION] = y
+    return d
 
 
 def period_range_label(df: pd.DataFrame) -> str:
@@ -93,7 +133,7 @@ def run_regression(train: pd.DataFrame, test: pd.DataFrame):
         subsample=0.8,
         colsample_bytree=0.8,
         random_state=42,
-        n_jobs=-1,
+        n_jobs=XGB_N_JOBS,
     )
     model.fit(X_train, y_train_log)
     pred_log = model.predict(X_test)
@@ -170,7 +210,7 @@ def run_regression_incidence(train: pd.DataFrame, test: pd.DataFrame):
         subsample=0.8,
         colsample_bytree=0.8,
         random_state=42,
-        n_jobs=-1,
+        n_jobs=XGB_N_JOBS,
     )
     model.fit(X_train, y_train_log)
     pred_log = model.predict(X_test)
@@ -232,6 +272,13 @@ def run_regression_incidence(train: pd.DataFrame, test: pd.DataFrame):
 
 
 def run_classification(train: pd.DataFrame, test: pd.DataFrame):
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    if THRESHOLD_MODE == "train_only":
+        thresholds = train_only_outbreak_thresholds(train)
+        train, test = relabel_outbreak(train, thresholds), relabel_outbreak(test, thresholds)
+        thresholds.round(1).rename("threshold_cases").to_csv(RESULTS_DIR / "outbreak_thresholds_train_only.csv")
+        print("Outbreak thresholds (train months only):", thresholds.round(0).to_dict())
+
     # A handful of rows may lack an outbreak label (target's own
     # next-month value was missing) -- drop just for this task.
     train_c = train.dropna(subset=[TARGET_CLASSIFICATION])
@@ -250,7 +297,7 @@ def run_classification(train: pd.DataFrame, test: pd.DataFrame):
         subsample=0.8,
         colsample_bytree=0.8,
         random_state=42,
-        n_jobs=-1,
+        n_jobs=XGB_N_JOBS,
         eval_metric="logloss",
     )
     model.fit(X_train, y_train)
@@ -267,10 +314,17 @@ def run_classification(train: pd.DataFrame, test: pd.DataFrame):
         "n_test": int(len(test_c)),
         "positive_rate_train": float(y_train.mean()),
         "positive_rate_test": float(y_test.mean()),
+        "threshold_mode": THRESHOLD_MODE,
+        "TP": int(((pred == 1) & (y_test == 1)).sum()),
+        "FN": int(((pred == 0) & (y_test == 1)).sum()),
+        "FP": int(((pred == 1) & (y_test == 0)).sum()),
+        "TN": int(((pred == 0) & (y_test == 0)).sum()),
     }
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(RESULTS_DIR / "classification_metrics.json", "w") as f:
+    # train_only -> classification_metrics.json (the corrected result);
+    # full_history -> classification_metrics_full_history.json (draft result)
+    suffix = "" if THRESHOLD_MODE == "train_only" else "_full_history"
+    with open(RESULTS_DIR / f"classification_metrics{suffix}.json", "w") as f:
         json.dump(metrics, f, indent=2)
     print("Classification metrics:", metrics)
 
@@ -280,13 +334,18 @@ def run_classification(train: pd.DataFrame, test: pd.DataFrame):
     plt.figure()
     shap.summary_plot(shap_values, X_test, show=False)
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / "shap_summary_classification.png", dpi=150)
+    plt.savefig(RESULTS_DIR / f"shap_summary_classification{suffix}.png", dpi=150)
     plt.close()
 
     return model, metrics
 
 
 def main():
+    global THRESHOLD_MODE
+    import sys
+    if "--full-history-threshold" in sys.argv[1:]:
+        THRESHOLD_MODE = "full_history"
+    print(f"Outbreak threshold mode: {THRESHOLD_MODE}")
     df = load_model_ready()
     train, test = chronological_split(df, test_fraction=0.2)
 

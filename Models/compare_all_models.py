@@ -31,14 +31,24 @@ from pathlib import Path
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
+DIV_DIR = RESULTS_DIR / "with_division"
 MODEL_SOURCES = {
     "XGBoost (raw cases)": RESULTS_DIR / "xgboost" / "regression_metrics.json",
     "XGBoost (incidence-based)": RESULTS_DIR / "xgboost" / "regression_incidence_metrics.json",
+    # original setup of the defence draft (no division input, seed 42)
     "LSTM": RESULTS_DIR / "lstm" / "metrics.json",
     "GRU": RESULTS_DIR / "gru" / "metrics.json",
     "CNN-LSTM": RESULTS_DIR / "cnn_lstm" / "metrics.json",
     "Attention-LSTM": RESULTS_DIR / "attention_lstm" / "metrics.json",
     "Attention-ConvLSTM": RESULTS_DIR / "attention_convlstm" / "metrics.json",
+    # with the division one-hot input (seed 42)
+    "LSTM + division": DIV_DIR / "lstm" / "metrics.json",
+    "GRU + division": DIV_DIR / "gru" / "metrics.json",
+    "CNN-LSTM + division": DIV_DIR / "cnn_lstm" / "metrics.json",
+    "Attention-LSTM + division": DIV_DIR / "attention_lstm" / "metrics.json",
+    "Attention-ConvLSTM + division": DIV_DIR / "attention_convlstm" / "metrics.json",
+    # final model
+    "GRU + division (5-seed ensemble)": DIV_DIR / "gru_ensemble" / "metrics.json",
 }
 
 

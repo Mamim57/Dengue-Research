@@ -1,0 +1,6 @@
+model,rows,n,MAE,RMSE,R2
+XGBoost (incidence-based),all 90 XGBoost test rows,90,386.0879187038585,960.7614269007692,0.7771991814957881
+XGBoost (incidence-based),same pairs as deep models,66,262.8162372843415,486.10156619883446,0.9477386581628513
+"GRU (original, no division)",same pairs as deep models,66,244.99632515510342,557.6295042124711,0.9312269945202305
+GRU + division (seed 42),same pairs as deep models,66,232.48188405591992,600.243540758228,0.9203140955820599
+GRU + division (5-seed ensemble),same pairs as deep models,66,205.98271277366393,376.2639763607926,0.9686879287039467
